@@ -29,4 +29,5 @@ selection.
 - Uninstalling and installing again.
 - Not yet used by hand. See TODO.
 
-Matthew ran `git init`; this version is the first commit. No remote yet.
+Matthew ran `git init`; this version is the first commit. On GitHub, private, as `MatthewCarven/MediaConverter`. Matthew is
+thinking about a better name.
