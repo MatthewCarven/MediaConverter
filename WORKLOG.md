@@ -31,3 +31,7 @@ selection.
 
 Matthew ran `git init`; this version is the first commit. On GitHub, public, as `MatthewCarven/MediaConverter`. Matthew is
 thinking about a better name.
+
+## 2026-12-31: licence
+
+MIT, at Matthew's request. The same text as Unnamed Menu's.

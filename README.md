@@ -52,3 +52,7 @@ To change the defaults, edit `DEFAULTS` and `QUALITIES` at the top of `converter
 | `install.py` | Adds and removes the menu. |
 | `tests/run.py` | All the tests, about a minute. The windows run on a hidden desktop. |
 | `tests/MenuCheck.cs` | Asks Windows for the real right-click menu and clicks it. Needs the .NET 10 SDK. |
+
+## License
+
+MIT: see [LICENSE](LICENSE). Use it, change it, share it; just keep the copyright notice.
