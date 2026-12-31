@@ -1,8 +1,8 @@
 # To do
 
 ## For Matthew
-- [ ] Slice: once it's merged, run `python install.py` in the main folder, or the menu won't have it.
-- [ ] Slice: is it on the menu for one video, and gone when several are selected? Only the registry entries are tested.
+- [ ] Slice: pick it with two videos selected. Windows shows the item then too, and what it starts hasn't been seen. The
+  program itself copes with several files: up to three windows at once, and the rest wait.
 - [ ] Slice: try it on a real phone clip and a real film. So far only made-up clips have been sliced.
 - [ ] Use it by hand: MP3, MP4 and Custom on real files. So far only tests have.
 - [ ] A real HDR video (phone or 4K film) to MP4: do the colours look right? Only a made-up one has been tried.

@@ -23,7 +23,8 @@ VERB = "MediaConverter"
 MP3 = ("1mp3", "MP3", "mp3", False, True)
 MP4 = ("2mp4", "MP4", "mp4", False, True)
 CUSTOM = ("3custom", "Custom...", "custom", True, True)
-SLICE = ("4slice", "Slice...", "slice", False, False)  # frame numbers only mean something in one file
+# Frame numbers only mean something in one file. Windows still shows the item for several, though.
+SLICE = ("4slice", "Slice...", "slice", False, False)
 MENUS = {
     "MediaConverter.Video": (converter.VIDEO_EXTS, (MP3, MP4, CUSTOM, SLICE)),
     "MediaConverter.Audio": (converter.AUDIO_EXTS, (MP3, CUSTOM)),

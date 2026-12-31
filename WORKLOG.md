@@ -65,5 +65,8 @@ one go. Exact frames turned out easy enough, so there's no approximate path. Wri
 - Twelve deliberate faults in `converter.py`: the tests catch eleven. The twelfth (no early start for TS) only makes it slower,
   because the second try puts it right.
 - Pictures of the window, dark and light.
-- Not checked: the real menu. `install.py` has only written to a scratch part of the registry, because the installed menu runs
-  the main folder. No real videos yet either, and no true field-coded interlaced one.
+- Not checked: real videos, and a true field-coded interlaced one.
+
+Merged and installed the same day, at Matthew's word. `MenuCheck.cs` on the real menu: Slice... is there for a video and not
+for a sound file. It's there for two videos as well, and not greyed: `MultiSelectModel=Single` doesn't hide an item inside a
+submenu. Nobody has clicked it on the real menu yet.
