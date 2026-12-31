@@ -1,4 +1,4 @@
-"""The windows: the list of conversions under way, and the Custom options."""
+"""The windows: the list of conversions under way, the Custom options, and Slice."""
 
 import ctypes
 import gc
@@ -21,6 +21,7 @@ TITLE = "Media Converter"
 ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
 SOUND_JOBS_AT_ONCE = 4  # a video uses every core by itself, so those go one at a time
 CLOSE_AFTER = 3.0  # seconds the window stays up once everything has worked
+SLICES_AT_ONCE = 3  # windows; any more files wait for one to close
 
 LIGHT = dict(bg="#f5f5f7", panel="#ffffff", text="#1b1b1f", dim="#62626b", line="#d3d3da",
              accent="#2f6fde", on_accent="#ffffff", bad="#b3261e", good="#1f7a3d", off="#a3a3ab")
@@ -41,6 +42,16 @@ def clock(seconds):
     m, s = divmod(int(seconds), 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def fine_clock(seconds):
+    """With thousandths, which is enough to tell any two frames apart."""
+    whole, thousandths = divmod(round(max(0.0, seconds) * 1000), 1000)
+    return f"{clock(whole)}.{thousandths:03}"
+
+
+def short(name):
+    return name if len(name) <= 48 else name[:30] + "…" + name[-17:]
 
 
 def run(inbox, settings_path):
@@ -74,7 +85,7 @@ def work(job, events):
 
 
 def describe(path, found):
-    """Thread: a line about the file for the top of the Custom window."""
+    """Thread: a line about the file for the top of the Custom and Slice windows."""
     try:
         info = c.probe(path)
     except c.ConvertError as e:
@@ -95,8 +106,30 @@ def look_for_nvidia(found):
     found.put(("nvidia", c.has_nvidia()))
 
 
+def count_frames(frames, found):
+    """Thread: takes seconds for a film, and minutes for some old kinds of file."""
+    try:
+        frames.read(lambda fraction: found.put(("counting", fraction)))
+        found.put(("counted",))
+    except c.Cancelled:
+        pass
+    except c.ConvertError as e:
+        found.put(("failed", str(e)))
+    except Exception:
+        found.put(("failed", traceback.format_exc()[-600:]))
+
+
+def look(frames, side, number, size, found):
+    """Thread: one frame as a picture."""
+    try:
+        data = frames.picture(number, *size)
+    except (c.ConvertError, OSError):
+        data = b""
+    found.put(("picture", side, number, data))
+
+
 class App:
-    """The list window. It stays hidden while there's only a Custom window to show."""
+    """The list window. It stays hidden while there's only a Custom or Slice window to show."""
 
     def __init__(self, inbox, settings_path):
         self.inbox = inbox
@@ -107,6 +140,8 @@ class App:
         self.began = {}
         self.events = queue.Queue()
         self.custom = None
+        self.slices = []  # their windows
+        self.to_slice = []  # files waiting for one
         self.closing = False
         self.asking = False
         self.finished_at = None
@@ -142,12 +177,13 @@ class App:
         s.map("TButton", background=[("active", p["line"]), ("disabled", p["bg"])])
         s.configure("Main.TButton", background=p["accent"], foreground=p["on_accent"], bordercolor=p["accent"])
         s.map("Main.TButton", background=[("active", p["accent"]), ("disabled", p["line"])])
-        for w in ("TCombobox", "TEntry"):
+        for w in ("TCombobox", "TEntry", "TSpinbox"):
             s.configure(w, padding=self.px(4), arrowcolor=p["text"], background=p["panel"])
             s.map(w, fieldbackground=[("disabled", p["bg"]), ("readonly", p["panel"])],
                   foreground=[("disabled", p["off"])], arrowcolor=[("disabled", p["off"])],
                   background=[("disabled", p["bg"])], bordercolor=[("focus", p["accent"])],
                   selectbackground=[("readonly", p["panel"])], selectforeground=[("readonly", p["text"])])
+        s.configure("TSpinbox", arrowsize=self.px(13))
         s.configure("TCheckbutton", indicatorbackground=p["panel"], indicatorforeground=p["on_accent"],
                     indicatorsize=self.px(13))
         s.map("TCheckbutton", background=[("active", p["bg"])],
@@ -165,13 +201,14 @@ class App:
                              ("selectBackground", p["accent"]), ("selectForeground", p["on_accent"])):
             self.root.option_add(f"*TCombobox*Listbox.{name}", colour)
 
-    def dress(self, window):
+    def dress(self, window, shift=0):
         """Icon, dark title bar, middle of the screen. Call once its contents are in place."""
         if os.path.exists(ICON):
             window.iconbitmap(ICON)
         window.update_idletasks()
         w, h = max(window.winfo_reqwidth(), window.winfo_width()), window.winfo_reqheight()
-        window.geometry(f"+{(window.winfo_screenwidth() - w) // 2}+{(window.winfo_screenheight() - h) // 3}")
+        x, y = (window.winfo_screenwidth() - w) // 2, (window.winfo_screenheight() - h) // 3
+        window.geometry(f"+{x + shift}+{y + shift}")
         if self.colours is DARK:
             on = ctypes.c_int(1)
             handle = ctypes.c_void_p(ctypes.windll.user32.GetParent(ctypes.c_void_p(window.winfo_id())))
@@ -230,7 +267,10 @@ class App:
         self.jobs.append(job)
         self.state[job] = "waiting"
         self.progress[job] = 0.0
-        name = f"{os.path.basename(path)}  →  {c.FORMATS[opts.format].label.split(' (')[0]}"
+        name = os.path.basename(path)
+        if opts.cut:
+            name += f", frames {opts.cut.first} to {opts.cut.last}"
+        name += f"  →  {c.FORMATS[opts.format].label.split(' (')[0]}"
         self.list.insert("", "end", iid=str(len(self.jobs) - 1), text=name, values=("Waiting",), tags=("waiting",))
         if self.root.state() == "withdrawn":
             self.dress(self.root)
@@ -258,6 +298,8 @@ class App:
         for mode, path in self.inbox.take():
             if mode == "custom":
                 customs.append(path)
+            elif mode == "slice":
+                self.to_slice.append(path)
             else:
                 self.add(path, c.Options(mode, preset=True))
         if customs:
@@ -265,6 +307,8 @@ class App:
                 self.custom.add_files(customs)
             else:
                 self.custom = Custom(self, customs)
+        while self.to_slice and len(self.slices) < SLICES_AT_ONCE:
+            self.slices.append(Slice(self, self.to_slice.pop(0)))
 
         while True:
             try:
@@ -381,7 +425,7 @@ class App:
         self.closing = True
 
     def _should_quit(self):
-        if self.custom or self.asking or self._count("running"):
+        if self.custom or self.slices or self.asking or self._count("running"):
             return False
         if self.closing or not self.jobs:
             return True
@@ -396,6 +440,24 @@ class App:
         opens where the right-click was, so it's often under the pointer already."""
         before, self.pointer = self.pointer, self.root.winfo_pointerxy()
         return before not in (None, self.pointer) and self.root.winfo_containing(*self.pointer) is not None
+
+    # --- Remembering the last choices: one set for sound files, one for videos, one for slices
+
+    def saved(self):
+        try:
+            with open(self.settings_path, encoding="utf-8") as f:
+                saved = json.load(f)
+            return saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save(self, kind, choices):
+        saved = self.saved() | {kind: choices}
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(saved, f, indent=2)
+        except OSError:
+            pass  # not worth stopping for
 
     def _crashed(self, *exc):
         messagebox.showerror(TITLE, "".join(traceback.format_exception(*exc))[-1500:])
@@ -550,9 +612,7 @@ class Custom:
     def add_files(self, files):
         self.files += [p for p in files if p not in self.files]
         many = len(self.files) > 1
-        name = os.path.basename(self.files[0])
-        if len(name) > 48:
-            name = name[:30] + "…" + name[-17:]
+        name = short(os.path.basename(self.files[0]))
         self.head.configure(text=f"{len(self.files)} files" if many else name)
         if many:
             self.about.configure(text=f"{name} and {len(self.files) - 1} more")
@@ -602,19 +662,11 @@ class Custom:
         if chosen:
             self.folder.set(os.path.normpath(chosen))
 
-    # --- Remembering the last choices, separately for sound files and videos
-
-    def _saved(self):
-        try:
-            with open(self.app.settings_path, encoding="utf-8") as f:
-                saved = json.load(f)
-            return saved if isinstance(saved, dict) else {}
-        except (OSError, ValueError):
-            return {}
+    # --- The choices themselves
 
     def _load(self):
         known = {f.name for f in fields(c.Options)}
-        saved = self._saved().get(self.kind)
+        saved = self.app.saved().get(self.kind)
         saved = {k: v for k, v in saved.items() if k in known} if isinstance(saved, dict) else {}
         opts = c.Options(**({"format": "mp3" if self.kind == "sound" else "mp4"} | saved))
         for name in ("format", "video", "quality", "height", "fps", "audio", "channels", "rate"):
@@ -647,13 +699,7 @@ class Custom:
         except c.ConvertError as e:
             self.error.configure(text=str(e))
             return
-        saved = self._saved()
-        saved[self.kind] = {k: v for k, v in asdict(opts).items() if k not in ("start", "end", "preset")}
-        try:
-            with open(self.app.settings_path, "w", encoding="utf-8") as f:
-                json.dump(saved, f, indent=2)
-        except OSError:
-            pass  # not worth stopping for
+        self.app.save(self.kind, {k: v for k, v in asdict(opts).items() if k not in ("start", "end", "cut", "preset")})
         self._gone()
         for path in self.files:
             self.app.add(path, opts)
@@ -665,3 +711,187 @@ class Custom:
         self.window.after_cancel(self._timer)
         self.window.destroy()
         self.app.custom = None
+
+
+# --- Slice ---------------------------------------------------------------------------------------
+
+class FramePicker:
+    """A picture of one frame, with the box under it that says which one."""
+
+    SIZE = (352, 198)
+
+    def __init__(self, app, parent, title, changed):
+        px, colours = app.px, app.colours
+        self.size = [px(n) for n in self.SIZE]
+        self.shown = None  # the number of the frame in the picture
+        self.busy = False  # one is being fetched
+        self.frame = ttk.Frame(parent)
+        space = tk.Frame(self.frame, width=self.size[0], height=self.size[1], bg=colours["panel"])
+        space.pack()
+        space.pack_propagate(False)
+        self.picture = tk.Label(space, bg=colours["panel"], fg=colours["dim"], bd=0)
+        self.picture.pack(expand=True)
+        row = ttk.Frame(self.frame)
+        row.pack(fill="x", pady=(px(8), 0))
+        ttk.Label(row, text=title).pack(side="left")
+        self.text = tk.StringVar(parent)
+        self.box = ttk.Spinbox(row, textvariable=self.text, from_=1, to=1, increment=1, width=9, state="disabled")
+        self.box.pack(side="left", padx=px(8))
+        self.time = ttk.Label(row, style="Dim.TLabel")
+        self.time.pack(side="right")
+        self.text.trace_add("write", lambda *_: changed())
+
+    @property
+    def number(self):
+        """What's in the box, or None if that isn't a frame."""
+        text = self.text.get().strip()
+        number = int(text) if text.isascii() and text.isdigit() else 0
+        return number if 1 <= number <= self.box["to"] else None
+
+    def show(self, number, data):
+        self.shown = number
+        self.image = tk.PhotoImage(master=self.picture, data=data) if data else ""
+        self.picture.configure(image=self.image, text="" if data else "No picture of this frame")
+
+
+class Slice:
+    def __init__(self, app, path):
+        self.app = app
+        self.path = path
+        self.frames = c.Frames(path)
+        self.counted = False
+        self.found = queue.Queue()  # answers from the threads
+        self.window = tk.Toplevel(app.root, bg=app.colours["bg"])
+        self.window.withdraw()
+        self._build()
+        self.window.resizable(False, False)
+        app.dress(self.window, shift=app.px(32) * len(app.slices))
+        self.window.deiconify()
+        self.window.lift()
+        self.window.focus_force()
+        threading.Thread(target=describe, args=(path, self.found), daemon=True).start()
+        threading.Thread(target=count_frames, args=(self.frames, self.found), daemon=True).start()
+        self._listen()
+
+    def _build(self):
+        w, px = self.window, self.app.px
+        w.title(f"Slice - {TITLE}")
+        w.protocol("WM_DELETE_WINDOW", self.cancel)
+        w.bind("<Escape>", lambda e: self.cancel())
+        w.bind("<Return>", lambda e: self.convert())
+        f = ttk.Frame(w, padding=px(18))
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=short(os.path.basename(self.path)), style="Head.TLabel").pack(anchor="w")
+        self.about = ttk.Label(f, text="Looking at it…", style="Dim.TLabel")
+        self.about.pack(anchor="w", pady=(px(2), px(12)))
+
+        pair = ttk.Frame(f)
+        pair.pack()
+        self.first = FramePicker(self.app, pair, "First frame", self._adjust)
+        self.last = FramePicker(self.app, pair, "Last frame", self._adjust)
+        self.first.frame.pack(side="left", padx=(0, px(16)))
+        self.last.frame.pack(side="left")
+        for side in (self.first, self.last):
+            side.box.bind("<Prior>", lambda e, side=side: self._jump(side, 1))
+            side.box.bind("<Next>", lambda e, side=side: self._jump(side, -1))
+
+        self.summary = ttk.Label(f, text="Counting the frames…", style="Head.TLabel", wraplength=px(700))
+        self.summary.pack(anchor="w", pady=(px(14), 0))
+        ttk.Label(f, text="Up and Down step one frame, Page Up and Page Down one second. Both frames are included.",
+                  style="Dim.TLabel").pack(anchor="w", pady=(px(2), px(14)))
+
+        bottom = ttk.Frame(f)
+        bottom.pack(fill="x")
+        saved = self.app.saved().get("slice")
+        saved = saved if isinstance(saved, dict) else {}
+        self.format, self.quality = Choice(bottom, width=8), Choice(bottom, width=10)
+        self.format.offer({k: fmt.label for k, fmt in c.FORMATS.items() if fmt.video}, saved.get("format", "mp4"))
+        self.quality.offer({q: q for q in c.QUALITIES}, saved.get("quality", c.DEFAULTS["quality"]))
+        for label, box in (("Convert to", self.format), ("Quality", self.quality)):
+            ttk.Label(bottom, text=label).pack(side="left", padx=(0, px(8)))
+            box.pack(side="left", padx=(0, px(20)))
+        ttk.Button(bottom, text="Cancel", command=self.cancel).pack(side="right")
+        self.button = ttk.Button(bottom, text="Slice", style="Main.TButton", command=self.convert, state="disabled")
+        self.button.pack(side="right", padx=(0, px(8)))
+
+    def _listen(self):
+        while not self.found.empty():
+            what, *rest = self.found.get()
+            if what == "about":
+                self.about.configure(text=rest[1])
+            elif what == "counting":
+                self.summary.configure(text=f"Counting the frames… {rest[0]:.0%}")
+            elif what == "failed":
+                self.summary.configure(text=rest[0], foreground=self.app.colours["bad"])
+            elif what == "counted":
+                self._counted()
+            else:
+                side, number, data = rest
+                side = getattr(self, side)
+                side.busy = False
+                side.show(number, data)
+                self._look()
+        self._timer = self.window.after(50, self._listen)
+
+    def _counted(self):
+        for side in (self.first, self.last):
+            side.box.configure(to=len(self.frames), state="normal")
+        self.counted = True
+        self.first.text.set("1")
+        self.last.text.set(str(len(self.frames)))
+        self.first.box.focus_set()
+        self.first.box.selection_range(0, "end")
+
+    def _adjust(self):
+        """Whenever a number changes: the times, how long it all is, and the pictures."""
+        if not self.counted:
+            return
+        for side in (self.first, self.last):
+            time = self.frames.times[side.number - 1] - self.frames.info.start if side.number else None
+            side.time.configure(text=f"at {fine_clock(time)}" if side.number else "")
+        problem = self._problem()
+        if not problem:
+            first, last = self.first.number, self.last.number
+            count = last - first + 1
+            words = f"{count} frame{'s' * (count > 1)}, {fine_clock(self.frames.seconds(first, last))} long"
+        self.summary.configure(text=problem or words, foreground=self.app.colours["bad" if problem else "text"])
+        self.button.state(["disabled" if problem else "!disabled"])
+        self._look()
+
+    def _problem(self):
+        if not (self.first.number and self.last.number):
+            return f"The frames go from 1 to {len(self.frames)}."
+        if self.last.number < self.first.number:
+            return "The last frame comes before the first."
+
+    def _look(self):
+        """Fetch pictures that are out of date, one at a time for each side however fast the numbers change."""
+        for name in ("first", "last"):
+            side = getattr(self, name)
+            if side.number and side.number != side.shown and not side.busy:
+                side.busy = True
+                threading.Thread(target=look, args=(self.frames, name, side.number, side.size, self.found),
+                                 daemon=True).start()
+
+    def _jump(self, side, seconds):
+        if side.number:
+            side.text.set(str(self.frames.jump(side.number, seconds)))
+        return "break"
+
+    def convert(self):
+        if not self.counted or self._problem():
+            return
+        opts = c.Options(self.format.value, quality=self.quality.value,
+                         cut=self.frames.cut(self.first.number, self.last.number))
+        self.app.save("slice", {"format": opts.format, "quality": opts.quality})
+        self._gone()
+        self.app.add(self.path, opts)
+
+    def cancel(self):
+        self._gone()
+
+    def _gone(self):
+        self.frames.cancel()
+        self.window.after_cancel(self._timer)
+        self.window.destroy()
+        self.app.slices.remove(self)

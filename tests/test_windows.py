@@ -25,6 +25,8 @@ sys.path.insert(0, ROOT)
 import app
 import converter as c
 
+from test_converter import X264, frame_numbers, numbered
+
 entry = SourceFileLoader("convert_entry", os.path.join(ROOT, "convert.pyw")).load_module()
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -293,6 +295,156 @@ class Windows(unittest.TestCase):
         with open(self.settings, encoding="utf-8") as f:
             self.assertEqual(json.load(f)["video"]["quality"], "Small")
 
+    def slice_window(self, *files):
+        self.inbox.post("slice", list(files))
+        a = app.App(self.inbox, self.settings)
+        self.assertEqual(a.root.state(), "withdrawn")
+        return a, a.slices[0]
+
+    def pictured(self, w):
+        return w.counted and all(side.shown and side.shown == side.number for side in (w.first, w.last))
+
+    @hidden
+    def test_slice(self):
+        clip = self.make("clip.mkv", *numbered(100), "-f", "lavfi", "-i", "sine=d=4", *X264, "-c:a", "aac")
+        a, w = self.slice_window(clip)
+        self.assertTrue(w.button.instate(["disabled"]) and w.first.box.instate(["disabled"]))
+        w.convert()  # Return, before the frames are counted: nothing happens
+        self.assertTrue(self.until(a, lambda: self.pictured(w) and "320" in w.about["text"]))
+        self.assertEqual((w.first.number, w.last.number), (1, 100))
+        self.assertEqual(w.summary["text"], "100 frames, 0:04.000 long")
+        self.assertEqual(w.first.picture["text"] + w.last.picture["text"], "")
+
+        for text in ("0", "101", "", "abc", "-3", "1.5"):
+            w.first.text.set(text)
+            self.assertEqual(w.summary["text"], "The frames go from 1 to 100.")
+            self.assertTrue(w.button.instate(["disabled"]))
+        w.first.text.set("50")
+        w.last.text.set("49")
+        self.assertIn("before the first", w.summary["text"])
+        self.assertTrue(w.button.instate(["disabled"]))
+        w.convert()
+        self.assertEqual((a.jobs, len(a.slices)), ([], 1))
+
+        w.last.box.event_generate("<<Increment>>")  # what Up, the arrow and the wheel do
+        self.assertEqual((w.last.number, w.summary["text"]), (50, "1 frame, 0:00.040 long"))
+        w._jump(w.last, 1)
+        self.assertEqual((w.last.number, w.last.time["text"]), (75, "at 0:02.960"))
+        w.last.box.event_generate("<<Decrement>>")
+        self.assertEqual((w.last.number, w.summary["text"]), (74, "25 frames, 0:01.000 long"))
+        self.assertTrue(self.until(a, lambda: self.pictured(w)))
+        # The picture is the frame the box says: read the bars off it.
+        for side in (w.first, w.last):
+            image = side.image
+            bars = [image.get(round((bit + 0.5) * image.width() / 10), image.height() // 2)[0] > 125 for bit in range(10)]
+            self.assertEqual(sum(on << bit for bit, on in enumerate(bars)), side.number - 1)
+        shoot(w.window, "slice-bars")
+
+        w.quality.value = "Small"
+        w.convert()
+        self.assertEqual((a.slices, a.root.state()), ([], "normal"))
+        self.assertIn("clip.mkv, frames 50 to 74", a.list.item("0")["text"])
+        self.assertTrue(self.closed(a, 30))
+        self.assertEqual(frame_numbers(os.path.join(self.dir, "clip frames 50-74.mp4")), list(range(49, 74)))
+        with open(self.settings, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"slice": {"format": "mp4", "quality": "Small"}})
+
+        a, w = self.slice_window(clip)
+        self.assertEqual((w.format.value, w.quality.value), ("mp4", "Small"))
+        w.cancel()
+        self.assertTrue(self.closed(a))
+
+    @hidden
+    def test_slice_pictures_keep_up_with_fast_stepping(self):
+        a, w = self.slice_window(self.make("clip.mkv", *numbered(100), *X264))
+        self.assertTrue(self.until(a, lambda: self.pictured(w)))
+        real, asked = c.Frames.picture, []
+        self.addCleanup(setattr, c.Frames, "picture", real)
+        c.Frames.picture = lambda frames, number, *size: (asked.append(number), real(frames, number, *size))[1]
+        for _ in range(40):  # Up held down
+            w.first.box.event_generate("<<Increment>>")
+            a.root.update()
+        self.assertTrue(self.until(a, lambda: self.pictured(w)))
+        self.assertEqual((w.first.shown, asked[-1]), (41, 41))
+        self.assertLess(len(asked), 20)
+        w.cancel()
+        self.assertTrue(self.closed(a))
+
+    @hidden
+    def test_slice_of_something_that_is_no_video(self):
+        a, w = self.slice_window(self.make("song.mp4", "-f", "lavfi", "-i", "sine=d=1"))
+        self.assertTrue(self.until(a, lambda: "no video" in w.summary["text"]))
+        self.assertTrue(w.button.instate(["disabled"]))
+        w.convert()
+        w.cancel()
+        self.assertTrue(self.closed(a))
+
+    @hidden
+    def test_slices_of_several_files(self):
+        clip = self.make("0.mkv", *numbered(5), *X264)
+        files = [clip] + [shutil.copy(clip, os.path.join(self.dir, f"{n}.mkv")) for n in range(1, 5)]
+        a, _ = self.slice_window(*files)
+        self.assertEqual([os.path.basename(w.path) for w in a.slices], ["0.mkv", "1.mkv", "2.mkv"])
+        a.slices[1].cancel()
+        self.assertTrue(self.until(a, lambda: len(a.slices) == 3))
+        self.assertTrue(self.until(a, lambda: all(w.counted for w in a.slices)))
+        for w in list(a.slices):
+            w.convert()
+        self.assertEqual(a.root.state(), "normal")
+        self.assertTrue(self.until(a, lambda: a.slices))
+        self.assertEqual([os.path.basename(w.path) for w in a.slices], ["4.mkv"])
+        self.until(a, lambda: a._count("done") == 3)
+        self.assertFalse(self.closed(a, app.CLOSE_AFTER + 1))  # not while there's still one to choose
+        a.slices[0].cancel()
+        self.assertTrue(self.closed(a))
+        self.assertEqual(sorted(f for f in os.listdir(self.dir) if f.endswith(".mp4")),
+                         ["0 frames 1-5.mp4", "2 frames 1-5.mp4", "3 frames 1-5.mp4"])
+
+    @hidden
+    def test_slice_closed_while_counting(self):
+        """The listing of a big file has to stop with the window, not carry on unseen."""
+        clip = self.make("clip.mkv", *numbered(5), *X264)
+        real = c.Frames._lines
+        self.addCleanup(setattr, c.Frames, "_lines", real)
+        # Something that would go on for a minute, in place of ffprobe.
+        c.Frames._lines = lambda frames, *a: real(frames, "ffmpeg", "-v", "error", "-re", "-f", "lavfi", "-i",
+                                                 "sine=d=60", "-f", "null", "-")
+        a, w = self.slice_window(clip)
+        self.assertTrue(self.until(a, lambda: w.frames._process))
+        self.until(a, lambda: False, 0.5)  # the window goes on working meanwhile
+        self.assertIsNone(w.frames._process.poll())
+        shoot(w.window, "slice-counting")
+        process = w.frames._process
+        w.cancel()
+        process.wait(5)
+        self.assertTrue(self.closed(a))
+
+    def test_slice_threads_may_outlive_the_window(self):
+        """Like the one below, a failure here ends the whole test process."""
+        slow = threading.Event()
+        threads = []
+        real = c.Frames.picture
+        self.addCleanup(setattr, c.Frames, "picture", real)
+
+        def late(frames, *_):
+            threads.append(threading.current_thread())
+            slow.wait(20)
+            return b""
+
+        c.Frames.picture = late
+
+        @hidden
+        def session(self):
+            a, w = self.slice_window(self.make("clip.mkv", *numbered(5), *X264))
+            self.assertTrue(self.until(a, lambda: len(threads) == 2))
+            w.cancel()
+            self.assertTrue(self.closed(a))
+
+        session(self)
+        slow.set()
+        for t in threads:
+            t.join(10)
+
     def test_background_checks_may_outlive_the_window(self):
         """A failure here isn't a failed assertion: Tk ends the whole test process."""
         slow = threading.Event()
@@ -330,6 +482,35 @@ class Windows(unittest.TestCase):
             shoot(a.custom.window, "custom-" + ("dark" if dark else "light"))
             a.custom.cancel()
             self.assertTrue(self.closed(a))
+            clips = {"wide": "1280x720", "upright": "404x720"} if dark else {"wide": "1280x720"}
+            for shape, size in clips.items():
+                clip = self.make(shape + ".mp4", "-f", "lavfi", "-i", f"testsrc2=s={size}:r=30:d=4", "-f", "lavfi", "-i", "sine=d=4",
+                                 *X264, "-c:a", "aac")
+                a, w = self.slice_window(clip)
+                self.until(a, lambda: self.pictured(w) and "720" in w.about["text"], 10)
+                shoot(w.window, f"slice-{shape}-" + ("dark" if dark else "light"))
+                w.last.text.set("0")
+                shoot(w.window, f"slice-{shape}-wrong-" + ("dark" if dark else "light"))
+                w.cancel()
+                self.assertTrue(self.closed(a))
+
+    def test_every_menu_item_is_understood(self):
+        import install
+        self.addCleanup(setattr, sys, "argv", sys.argv)
+        self.addCleanup(setattr, app, "run", app.run)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.environ["MEDIA_CONVERTER_STATE"] = os.path.join(self.dir, "state")
+        self.addCleanup(os.environ.pop, "MEDIA_CONVERTER_STATE")
+        got = []
+        app.run = lambda inbox, settings: got.extend(inbox.take())
+        modes = [mode for _, _, mode, _, _ in install.MENUS["MediaConverter.Video"][1]]
+        for mode in modes:
+            sys.argv = ["convert.pyw", mode, "C:\\x.mp4"]
+            entry.main()
+        self.assertEqual(got, [(mode, "C:\\x.mp4") for mode in ("mp3", "mp4", "custom", "slice")])
+        sys.argv = ["convert.pyw", "nonsense", "C:\\x.mp4"]
+        with self.assertRaises(SystemExit):
+            entry.main()
 
     @hidden
     def test_the_way_explorer_does_it(self):

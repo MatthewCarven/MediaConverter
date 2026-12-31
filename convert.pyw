@@ -1,4 +1,4 @@
-"""What the right-click menu starts: convert.pyw mp3|mp4|custom FILE...
+"""What the right-click menu starts: convert.pyw mp3|mp4|custom|slice FILE...
 
 Explorer starts one of these per selected file, all at once. Each leaves a note of its file in an
 inbox folder, and the first to take the lock opens the window and works through the inbox. The
@@ -70,8 +70,8 @@ class Inbox:
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("mp3", "mp4", "custom"):
-        raise SystemExit("Usage: convert.pyw mp3|mp4|custom FILE...")
+    if len(sys.argv) < 3 or sys.argv[1] not in ("mp3", "mp4", "custom", "slice"):
+        raise SystemExit("Usage: convert.pyw mp3|mp4|custom|slice FILE...")
     state = os.environ.get("MEDIA_CONVERTER_STATE")  # the tests use one of their own
     inbox = Inbox(os.path.join(state or tempfile.gettempdir(), "MediaConverter-inbox"))
     inbox.post(sys.argv[1], [os.path.abspath(p) for p in sys.argv[2:]])

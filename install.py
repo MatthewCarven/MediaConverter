@@ -19,12 +19,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CLASSES = r"Software\Classes"
 VERB = "MediaConverter"
 
-# (order and name, words, what convert.pyw is told, line above it)
-MP3 = ("1mp3", "MP3", "mp3", False)
-MP4 = ("2mp4", "MP4", "mp4", False)
-CUSTOM = ("3custom", "Custom...", "custom", True)
+# (order and name, words, what convert.pyw is told, line above it, for several files too)
+MP3 = ("1mp3", "MP3", "mp3", False, True)
+MP4 = ("2mp4", "MP4", "mp4", False, True)
+CUSTOM = ("3custom", "Custom...", "custom", True, True)
+SLICE = ("4slice", "Slice...", "slice", False, False)  # frame numbers only mean something in one file
 MENUS = {
-    "MediaConverter.Video": (converter.VIDEO_EXTS, (MP3, MP4, CUSTOM)),
+    "MediaConverter.Video": (converter.VIDEO_EXTS, (MP3, MP4, CUSTOM, SLICE)),
     "MediaConverter.Audio": (converter.AUDIO_EXTS, (MP3, CUSTOM)),
 }
 
@@ -86,9 +87,9 @@ def install():
     icon = os.path.join(HERE, "icon.ico")
     script = os.path.join(HERE, "convert.pyw")
     for menu, (extensions, verbs) in MENUS.items():
-        for name, words, mode, line_above in verbs:
+        for name, words, mode, line_above, several in verbs:
             # Player: without it Explorer hides the menu when more than 15 files are selected.
-            values = {"MUIVerb": words, "MultiSelectModel": "Player"}
+            values = {"MUIVerb": words, "MultiSelectModel": "Player" if several else "Single"}
             if line_above:
                 values["CommandFlags"] = 0x20
             write(f"{menu}\\shell\\{name}", values)

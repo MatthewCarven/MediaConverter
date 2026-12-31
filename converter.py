@@ -4,6 +4,7 @@ The two right-click presets are just Options("mp3") and Options("mp4"): every de
 what they use. To change what "sensible" means, change DEFAULTS.
 """
 
+import bisect
 import json
 import os
 import shlex
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # --- What the presets do -------------------------------------------------------------------------
 
@@ -58,12 +59,25 @@ LOSSLESS = {"flac", "wav"}
 TEXT_SUBS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"}
 COVER_FORMATS = {"mp3", "m4a", "flac"}
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+HDR_TO_ORDINARY = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+                   "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+# These can start reading right at a keyframe. The rest only get somewhere near it.
+SEEK_WELL = ("mov,mp4", "matroska")
+# Left to itself ffmpeg evens out the pace, which can drop or repeat frames.
+EVERY_FRAME = ["-fps_mode", "passthrough", "-enc_time_base", "filter"]
+# Badly made files can have two frames for the same moment. Only one is ever seen, so it counts as one.
+ONE_PER_MOMENT = "select='isnan(prev_pts)+gt(pts,prev_pts)'"
 
 # The files the right-click menu appears on. ".ts" is left out on purpose: it's also TypeScript.
 VIDEO_EXTS = """.mp4 .m4v .mkv .webm .mov .avi .wmv .asf .flv .f4v .mpg .mpeg .m2ts .mts .3gp .3g2
                 .ogv .vob .divx""".split()
 AUDIO_EXTS = """.mp3 .m4a .m4b .aac .wav .flac .ogg .oga .opus .wma .aif .aiff .ape .wv .ac3 .eac3
                 .dts .mka .amr .caf .mp2 .au""".split()
+
+
+# A slice of a video: frames first to last, both included, counted from 1. Frames.cut() makes these.
+# start (by the file's own clock) and length say exactly what to keep, and seek is where to start reading.
+Cut = namedtuple("Cut", "first last seek start length")
 
 
 @dataclass
@@ -82,6 +96,7 @@ class Options:
     end: float = 0.0
     folder: str = ""  # empty = beside the original
     extra: str = ""
+    cut: Cut = None
 
 
 class ConvertError(Exception):
@@ -108,6 +123,14 @@ def tool(name):
     return path
 
 
+def _number(text):
+    """ffprobe writes N/A, or nothing at all, for what it doesn't know."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
 class Info:
     """What ffprobe says about a file, boiled down."""
 
@@ -120,6 +143,8 @@ class Info:
             self.duration = float(fmt.get("duration", 0))
         except ValueError:
             self.duration = 0.0
+        self.start = _number(fmt.get("start_time")) or 0.0  # the clock in some files doesn't begin at 0
+        self.container = fmt.get("format_name", "")
 
         def kind(name):
             return [s for s in streams if s.get("codec_type") == name]
@@ -157,6 +182,143 @@ def probe(path):
     return Info(path, data)
 
 
+class Frames:
+    """When each frame of a video is shown, so frames can be counted, looked at and cut between.
+
+    Going by the real times rather than frame / fps is what makes it exact: phones and screen
+    recorders don't keep an even pace. read() blocks, so call it on a thread; cancel() works from
+    any other.
+    """
+
+    HAIR = 0.000005  # seconds to cut early, so rounding can't put a frame on the wrong side
+    SAMPLE = 50
+
+    def __init__(self, path):
+        self.path = path
+        self.info = None
+        self.times = []  # by the file's own clock, which may not begin at 0
+        self.end = 0.0  # when the last frame is over
+        self._keys = []  # the frames that can be decoded without any earlier one
+        self._process = None
+        self._cancelled = False
+        self._lock = threading.Lock()
+
+    def __len__(self):
+        return len(self.times)
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            if self._process and self._process.poll() is None:
+                self._process.kill()
+
+    def read(self, progress=lambda fraction: None):
+        self.info = info = probe(self.path)
+        if not info.video:
+            raise ConvertError("There's no video in this file.")
+
+        def report(time):
+            if info.duration and len(times) % 500 == 0:
+                progress(min(max(0.0, time - info.start) / info.duration, 1.0))
+
+        # The packets say when their frames are shown, and listing them takes seconds even for a film.
+        times, lasts, untimed = [], {}, False
+        for shown, decoded, length, flags in self._ffprobe("packet=pts_time,dts_time,duration_time,flags"):
+            time = _number(shown)
+            if "K" in flags:
+                self._keys.append(_number(decoded) if time is None else time)
+            if time is None:
+                untimed = True
+            elif "D" not in flags:  # D: there for others to build on, not to be shown
+                times.append(time)
+                lasts[time] = _number(length)
+                report(time)
+        self._keys = sorted(k for k in self._keys if k is not None)
+        times = sorted(set(times))
+
+        # That's no use if this kind of file leaves times out (AVI, MPG) or doesn't keep one frame to a
+        # packet. So decode the start and compare, and if it's wrong decode the lot.
+        sample, seen = set(), set()
+        for kind, time, *flags in self._ffprobe("packet=pts_time,flags:frame=best_effort_timestamp_time",
+                                                "-read_intervals", f"%+#{self.SAMPLE}", names=1):
+            if kind == "frame":
+                seen.add(_number(time))
+            elif "D" not in flags[0]:
+                sample.add(_number(time))
+        if untimed or None in sample or None in seen or not seen or seen != {t for t in sample if t >= min(seen)}:
+            times.clear()
+            for line in self._lines("ffmpeg", "-nostdin", "-v", "quiet", "-copyts", "-i", self.path, "-map",
+                                    f"0:{info.video['index']}", *EVERY_FRAME, "-stats_enc_pre", "pipe:1",
+                                    "-stats_enc_pre_fmt", "{pts} {tb}", "-f", "null", "-"):
+                ticks, _, tick = line.partition(" ")
+                over, _, under = tick.partition("/")
+                times.append(int(ticks) * int(over) / int(under))
+                report(times[-1])
+            times = sorted(set(times))
+        else:  # a recording that starts midway has frames that can't be decoded before its first good one
+            times = times[bisect.bisect_left(times, min(seen)):]
+        if not times:
+            raise ConvertError("ffmpeg can't find any frames in this video.")
+        self.times = times
+        usual = times[-1] - times[-2] if len(times) > 1 else 0.04
+        self.end = times[-1] + (lasts.get(times[-1]) or usual)
+
+    def _ffprobe(self, entries, *args, names=0):
+        for line in self._lines("ffprobe", "-v", "quiet", "-select_streams", str(self.info.video["index"]), *args,
+                                "-show_entries", entries, "-of", f"csv=p={names}", self.path):
+            if line:
+                yield line.split(",")[:4]
+
+    def _lines(self, program, *args):
+        with self._lock:
+            if self._cancelled:
+                raise Cancelled
+            self._process = subprocess.Popen(
+                [tool(program), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+        with self._process.stdout as lines:
+            for raw in lines:
+                yield raw.decode("ascii", "replace").strip()
+        self._process.wait()
+        if self._cancelled:
+            raise Cancelled
+
+    def seconds(self, first, last):
+        """How long these frames are on show, up to the moment the next one appears."""
+        return (self.times[last] if last < len(self.times) else self.end) - self.times[first - 1]
+
+    def jump(self, number, seconds):
+        """The frame that many seconds on, or back, but always at least one frame away."""
+        there = bisect.bisect_right(self.times, self.times[number - 1] + seconds + self.HAIR)
+        there = max(there, number + 1) if seconds > 0 else min(there, number - 1)
+        return min(max(there, 1), len(self.times))
+
+    def cut(self, first, last):
+        start = self.times[first - 1]
+        # From a keyframe at least a second before, because the sound may be stored a bit apart.
+        key = bisect.bisect_right(self._keys, start - 1) - 1
+        near = 0.001 if self.info.container.startswith(SEEK_WELL) else -2
+        seek = max(0.0, self._keys[key] - self.info.start + near) if key > 0 else 0.0
+        return Cut(first, last, seek, start - self.HAIR, self.seconds(first, last) - self.HAIR)
+
+    def picture(self, number, width, height):
+        """One frame, shrunk to fit, as a PPM file. Cut the same way as a slice, so it shows the truth."""
+        filters = [ONE_PER_MOMENT,
+                   f"scale=w='max(1,trunc(min({width},{height}*dar)))':h='max(1,trunc(min({height},{width}/dar)))'"]
+        if self.info.video.get("color_transfer") in HDR_TRANSFERS:
+            filters.append(HDR_TO_ORDINARY)
+        cut = self.cut(number, number)
+        for cut in (cut, cut._replace(seek=0.0)) if cut.seek else (cut,):
+            made = subprocess.run(
+                [tool("ffmpeg"), "-nostdin", "-v", "quiet", *_input(self.info, Options(cut=cut)),
+                 "-map", f"0:{self.info.video['index']}", "-frames:v", "1", *EVERY_FRAME, "-vf", ",".join(filters),
+                 "-c:v", "ppm", "-f", "image2pipe", "-"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+            if made.stdout:
+                break
+        return made.stdout
+
+
 def bit_depth(stream):
     for key in ("bits_per_raw_sample", "bits_per_sample"):
         try:
@@ -189,7 +351,9 @@ def attempts(info, opts):
     if not fmt.video:
         return [_audio_only(info, opts, fmt)]
 
-    copy_video = opts.video == "copy" or (opts.video == "auto" and _can_keep_video(info, opts, fmt))
+    # Copying can only cut at a keyframe, so a slice is always encoded.
+    copy_video = not opts.cut and (
+        opts.video == "copy" or (opts.video == "auto" and _can_keep_video(info, opts, fmt)))
     first = _video(info, opts, fmt, copy_video, opts.gpu)
     if opts.preset and copy_video and _same_type(info, fmt) and _all_copied(info, opts, fmt):
         raise Skip(f"Already a standard {fmt.label}, nothing to do.")
@@ -198,6 +362,8 @@ def attempts(info, opts):
         tries.append(_video(info, opts, fmt, False, opts.gpu))
     if opts.gpu and opts.video != "copy":
         tries.append(_video(info, opts, fmt, False, False))
+    if opts.cut and opts.cut.seek:  # slower but surer: read from the very beginning
+        tries.append(_video(info, replace(opts, cut=opts.cut._replace(seek=0.0)), fmt, False, False))
     return [t for i, t in enumerate(tries) if t not in tries[:i]]
 
 
@@ -206,6 +372,13 @@ def _same_type(info, fmt):
 
 
 def _input(info, opts):
+    if opts.cut:
+        # Go by the file's own clock (-copyts), as Frames does, but shifted so that the slice begins at 0.
+        # Then drop everything before 0. The error rate is for recordings that start midway: ffmpeg
+        # would give up on them, but Job counts the frames, which is the better check.
+        seek = ["-ss", f"{opts.cut.seek:.6f}"] if opts.cut.seek else []
+        return ["-copyts", "-max_error_rate", "1", "-itsoffset", f"{-opts.cut.start:.6f}", "-noaccurate_seek", *seek,
+                "-i", info.path, "-ss", "0", "-t", f"{opts.cut.length:.6f}"]
     args = []
     if opts.start:
         args += ["-ss", f"{opts.start:.3f}"]
@@ -236,7 +409,7 @@ def _tags(info):
 
 
 def _can_keep_audio(stream, opts, fmt):
-    return (opts.audio == "auto" and not (opts.channels or opts.rate or opts.start or opts.end)
+    return (opts.audio == "auto" and not (opts.channels or opts.rate or opts.start or opts.end or opts.cut)
             and stream.get("codec_name") in fmt.keep_audio)
 
 
@@ -312,6 +485,10 @@ def _video(info, opts, fmt, copy, gpu):
 
     codec = v.get("codec_name") if copy else fmt.video[0] if opts.video in ("auto", "copy") else opts.video
     args += ["-c:v", "copy"] if copy else _video_codec(info, opts, codec, gpu and codec in ("h264", "hevc"))
+    if opts.cut:
+        args += EVERY_FRAME
+        if kept:  # a subtitle that stays up past the end would make the file longer than its picture
+            args += ["-bsf:s", f"setts=duration=min(DURATION\\,{opts.cut.length:.6f}/TB-PTS)"]
     if opts.format == "mp4":
         args += ["-movflags", "+faststart"]  # starts playing before it's all downloaded
         if codec == "hevc":
@@ -324,7 +501,7 @@ def _video_codec(info, opts, codec, gpu):
     deep = bit_depth(v) > 8 and codec != "h264"
     hdr = v.get("color_transfer") in HDR_TRANSFERS
 
-    filters = []
+    filters = [ONE_PER_MOMENT] if opts.cut else []
     if opts.fps:
         filters.append(f"fps={opts.fps}")
     if opts.height:
@@ -335,8 +512,7 @@ def _video_codec(info, opts, codec, gpu):
     else:
         filters.append("crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0")  # these codecs need even sizes
     if hdr and not deep:  # squeeze HDR into the ordinary range, or it comes out grey and flat
-        filters.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-                       "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+        filters.append(HDR_TO_ORDINARY)
     pix = ("p010le" if gpu else "yuv420p10le") if deep else "yuv420p"
     filters.append(f"format={pix}")
 
@@ -360,6 +536,8 @@ def output_path(source, opts, taken=os.path.exists):
     """Where the result goes: never on top of anything, the original included."""
     folder = opts.folder or os.path.dirname(source)
     stem = os.path.splitext(os.path.basename(source))[0]
+    if opts.cut:
+        stem += f" frames {opts.cut.first}-{opts.cut.last}"
     ext = FORMATS[opts.format].ext
     path = os.path.join(folder, stem + ext)
     n = 1
@@ -377,6 +555,7 @@ class Job:
         self.opts = opts
         self.output = None
         self.note = ""
+        self._frames = 0  # how many ffmpeg says it wrote
         self._process = None
         self._cancelled = False
         self._lock = threading.Lock()
@@ -397,6 +576,9 @@ class Job:
         total = max(0.0, (self.opts.end or info.duration) - self.opts.start)
         if info.duration:
             total = min(total, info.duration - self.opts.start)
+        cut = self.opts.cut
+        if cut:
+            total = cut.length
 
         folder = self.opts.folder or os.path.dirname(self.source)
         try:
@@ -408,6 +590,10 @@ class Job:
         try:
             for n, args in enumerate(tries):
                 error = self._ffmpeg(args, partial, total, progress)
+                if error is None and cut and self._frames != cut.last - cut.first + 1:
+                    error = (f"This slice should have {cut.last - cut.first + 1} frames but came out with "
+                             f"{self._frames}, so it wasn't kept. The video may be damaged there.\n"
+                             "Custom can still cut it by time.")
                 if error is None:
                     break
                 if n == len(tries) - 1:
@@ -444,12 +630,14 @@ class Job:
                 self._process = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
                     creationflags=_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
-            seconds, speed = 0.0, ""
+            seconds, speed, self._frames = 0.0, "", 0
             with self._process.stdout as lines:
                 for raw in lines:
                     key, _, value = raw.decode("ascii", "replace").strip().partition("=")
                     if key == "out_time_us" and value.lstrip("-").isdigit():
                         seconds = max(0.0, int(value) / 1e6)
+                    elif key == "frame" and value.isdigit():
+                        self._frames = int(value)
                     elif key == "speed":
                         speed = value.strip()
                     elif key == "progress":

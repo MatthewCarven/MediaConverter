@@ -35,3 +35,35 @@ thinking about a better name.
 ## 2026-12-31: licence
 
 MIT, at Matthew's request. The same text as Unnamed Menu's.
+
+## 2026-12-31: Slice
+
+Matthew asked for "a basic video slicer that measures in frames (if easy else easier path please)", to slice and convert in
+one go. Exact frames turned out easy enough, so there's no approximate path. Written on a branch of its own.
+
+**How the frames stay exact**
+- `Frames` lists when every frame is shown, from the packets (about 4 s for two hours of 720p). A frame's number is its place
+  in that list, so an uneven frame rate doesn't matter.
+- AVI and MPG leave some of those times out, and other files could mislead. So the first 50 packets are decoded and
+  compared, and if they don't agree the whole video is decoded for its times.
+- The slice starts reading at a keyframe a second or more earlier, drops everything before the exact moment, and is always
+  encoded. Pictures in the window are cut the same way, so they show where the cut lands.
+- `Job` compares the number of frames ffmpeg wrote with the number wanted. If it's wrong it reads again from the very
+  beginning, and if it's still wrong it says so and keeps nothing.
+
+**Found on the way (ffmpeg 8.1.1)**
+- For TS and MPG ffmpeg moves the clock depending on which streams are read. `-copyts` with a negative `-itsoffset` avoids that.
+- `-ss` as an output option doesn't shift subtitles. Shifting the input does.
+- Left to itself ffmpeg evens out the frame rate and drops frames that come close together: `-fps_mode passthrough
+  -enc_time_base filter`.
+- A TS file's seek can land past the keyframe asked for, so those start two seconds earlier.
+
+**Checked**
+- `tests/run.py`, 68 tests. The clips have the frame number drawn on every frame as bars, which are read back from the result:
+  B-frames, uneven rates, 23.976, a picture that begins after the sound, open GOPs, recordings that start midway, AVI and MPG,
+  every codec, and where a beep lands in the sound.
+- Twelve deliberate faults in `converter.py`: the tests catch eleven. The twelfth (no early start for TS) only makes it slower,
+  because the second try puts it right.
+- Pictures of the window, dark and light.
+- Not checked: the real menu. `install.py` has only written to a scratch part of the registry, because the installed menu runs
+  the main folder. No real videos yet either, and no true field-coded interlaced one.
